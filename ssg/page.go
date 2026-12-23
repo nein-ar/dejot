@@ -90,6 +90,7 @@ type Site struct {
 	outputs   []outputSpec
 	ts        *templates
 	execCache *commandCache
+	versions  sync.Map // static file name to its versioned address
 
 	depMu     sync.Mutex
 	depHashes map[string]string

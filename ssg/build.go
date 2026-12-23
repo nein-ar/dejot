@@ -338,28 +338,49 @@ func (s *Site) wanted(name string) (string, bool) {
 	return "", false
 }
 
-func (s *Site) copyStatic(write func(string, []byte) error) error {
+// published is where a static file goes when something uses it
+func published(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, useDir)
+	if !ok {
+		return name, true
+	}
+	_, out, ok := strings.Cut(rest, "/")
+	return out, ok
+}
+
+type staticFile struct {
+	layer fs.FS
+	name  string
+}
+
+func (f staticFile) read() ([]byte, error) { return fs.ReadFile(f.layer, f.name) }
+
+// staticFiles maps every output name to the file that gives it. later layers
+// replace earlier files of the same name
+func (s *Site) staticFiles(where func(string) (string, bool)) (map[string]staticFile, error) {
 	layers, err := s.Config.StaticLayers()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// later layers replace earlier files of the same name, so each name is
-	// written once, from the last layer that has it
-	type file struct {
-		layer fs.FS
-		name  string
-	}
-	from := make(map[string]file)
+	from := make(map[string]staticFile)
 	for _, layer := range layers {
 		err := walkFiles(layer, func(name string) error {
-			if out, ok := s.wanted(name); ok {
-				from[out] = file{layer, name}
+			if out, ok := where(name); ok {
+				from[out] = staticFile{layer, name}
 			}
 			return nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
+	}
+	return from, nil
+}
+
+func (s *Site) copyStatic(write func(string, []byte) error) error {
+	from, err := s.staticFiles(s.wanted)
+	if err != nil {
+		return err
 	}
 	names := make([]string, 0, len(from))
 	for name := range from {
@@ -367,7 +388,7 @@ func (s *Site) copyStatic(write func(string, []byte) error) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		data, err := fs.ReadFile(from[name].layer, from[name].name)
+		data, err := from[name].read()
 		if err != nil {
 			return err
 		}

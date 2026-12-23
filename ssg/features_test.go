@@ -27,7 +27,7 @@ func TestThemeFeatures(t *testing.T) {
 	cfg.Themes = map[string]fs.FS{
 		"parent": fstest.MapFS{
 			"layouts/_default/baseof.html": file(`<title>{{ .Title }}</title>{{ if .Page.Uses "mermaid" }}MERMAID{{ end }}{{ block "main" . }}{{ end }}`),
-			"layouts/_default/single.html": file(`{{ define "main" }}<single>{{ .Page.TOC }}{{ .Content }}</single>{{ end }}`),
+			"layouts/_default/single.html": file(`{{ define "main" }}<single>{{ versioned "theme.css" }} {{ versioned "js/m.js" }} {{ .Page.TOC }}{{ .Content }}</single>{{ end }}`),
 			"layouts/_default/list.html": file(`{{ define "main" }}<list n={{ .Paginator.Number }}/{{ .Paginator.Total }} next={{ .Paginator.Next }} links={{ len .Paginator.Links }}>{{ range $i, $u := .Paginator.Links }}{{ if eq $i 0 }}first={{ $u }}{{ end }}{{ end }}` +
 				`{{ range .Paginator.Pages }}[{{ .Title }}: {{ .Summary }}]{{ end }}</list>{{ end }}`),
 			"layouts/_default/terms.html":            file(`{{ define "main" }}{{ range .Page.Terms }}{{ .Name }}={{ len .Pages }} {{ .Page.RelURL }};{{ end }}{{ end }}`),
@@ -76,7 +76,7 @@ func TestThemeFeatures(t *testing.T) {
 		"index.html":              {"<title>Home</title>", "xFirst,Second,"},
 		"posts/index.html":        {"n=1/2", "next=/sub/posts/page/2/", "links=2>first=/sub/posts/", "[A: 😄 doc", "[B: bee]"},
 		"posts/page/2/index.html": {"n=2/2", "[C: sea]"},
-		"posts/a/index.html":      {"MERMAID", "HI", `<div class="mermaid">graph TD`, `<prev to="/d">doc</prev>`, `<nav id="TableOfContents"><ul><li><a href="#Part">Part</a></li></ul></nav>`, "😄"},
+		"posts/a/index.html":      {"/sub/theme.css?v=", "/sub/js/m.js?v=", "MERMAID", "HI", `<div class="mermaid">graph TD`, `<prev to="/d">doc</prev>`, `<nav id="TableOfContents"><ul><li><a href="#Part">Part</a></li></ul></nav>`, "😄"},
 		"tags/index.html":         {"Plan 9=2 /sub/tags/plan-9/;"},
 		"tags/plan-9/index.html":  {"[A: ", "[B: bee]"},
 		"404.html":                {"missing"},

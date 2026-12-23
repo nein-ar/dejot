@@ -1,6 +1,8 @@
 package ssg
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	htmltmpl "html/template"
@@ -43,6 +45,7 @@ func (s *Site) funcMap() htmltmpl.FuncMap {
 		"absURL":         s.absURL,
 		"relURL":         s.relURL,
 		"asset":          s.assetURL,
+		"versioned":      s.versionedURL,
 		"href":           href,
 		"add":            add,
 		"sub":            sub,
@@ -162,6 +165,31 @@ func (s *Site) assetURL(name string) string {
 		return strings.TrimSuffix(assets, "/") + "/" + strings.TrimPrefix(name, "/")
 	}
 	return s.absURL(name)
+}
+
+// versionedURL is the address of a static file with a sum of its content, so
+// that a changed file is not answered by a cache that holds the old one
+func (s *Site) versionedURL(name string) (string, error) {
+	name = strings.TrimPrefix(name, "/")
+	if u, ok := s.versions.Load(name); ok {
+		return u.(string), nil
+	}
+	files, err := s.staticFiles(published)
+	if err != nil {
+		return "", err
+	}
+	file, ok := files[name]
+	if !ok {
+		return "", fmt.Errorf("ssg: versioned %s: no such static file", name)
+	}
+	data, err := file.read()
+	if err != nil {
+		return "", fmt.Errorf("ssg: versioned %s: %w", name, err)
+	}
+	sum := sha256.Sum256(data)
+	u := s.assetURL(name) + "?v=" + hex.EncodeToString(sum[:4])
+	s.versions.Store(name, u)
+	return u, nil
 }
 
 func href(currentPath, target string) string {

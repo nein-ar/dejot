@@ -256,7 +256,9 @@ is wanted: `{{ if .Page.Uses "mermaid" }}`. `code` and `math` are recorded too.
 
 `href CURRENT TARGET` makes a root relative link relative to the current output
 path. `asset PATH` resolves a site-root path, or joins it to `params.assets_url`
-when that is set. `djot SOURCE` renders a Djot string to safe HTML.
+when that is set. `versioned NAME` is the address of a static file with a sum of
+its content, for a stylesheet or a script that a cache must not answer with an
+old copy. `djot SOURCE` renders a Djot string to safe HTML.
 
 ## Commands
 
