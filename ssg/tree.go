@@ -180,8 +180,9 @@ type Paginator struct {
 	Pages  []*Page
 	Number int
 	Total  int
-	Prev   string // URL, empty on the first
-	Next   string // URL, empty on the last
+	Prev   string   // URL, empty on the first
+	Next   string   // URL, empty on the last
+	Links  []string // URL of every part in order, for a numbered pager
 }
 
 type paged struct {
@@ -212,15 +213,19 @@ func (s *Site) paginate(p *Page) []paged {
 		}
 		return path.Join(dir, "page", pathFromRel(strconv.Itoa(n), s.Config))
 	}
+	links := make([]string, total)
+	for i := range links {
+		links[i] = s.relURL(urlFromPath(at(i + 1)))
+	}
 	out := make([]paged, total)
 	for i := range out {
 		n := i + 1
-		pg := &Paginator{Pages: list[i*size : min(n*size, len(list))], Number: n, Total: total}
+		pg := &Paginator{Pages: list[i*size : min(n*size, len(list))], Number: n, Total: total, Links: links}
 		if n > 1 {
-			pg.Prev = s.relURL(urlFromPath(at(n - 1)))
+			pg.Prev = links[i-1]
 		}
 		if n < total {
-			pg.Next = s.relURL(urlFromPath(at(n + 1)))
+			pg.Next = links[i+1]
 		}
 		out[i] = paged{at(n), pg}
 	}

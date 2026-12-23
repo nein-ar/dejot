@@ -231,7 +231,7 @@ The context contains:
 | `.Data` | `.Site.Data` |
 | `.Params` | `.Page.Params` |
 | `.Pages` | child pages of the current section |
-| `.Paginator` | `Pages`, `Number`, `Total`, `Prev`, `Next` of the part of a list being written |
+| `.Paginator` | `Pages`, `Number`, `Total`, `Prev`, `Next` of the part of a list being written, and `Links` to every part |
 
 Functions include `dict`, `list`, `default`, string helpers, `href`, `asset`,
 `absURL`, `relURL`, `json`, `safeHTML`, `safeURL`, `date`, `formatTime`,
