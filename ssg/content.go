@@ -221,6 +221,10 @@ func (s *Site) loadPage(filename, rel string) (*Page, error) {
 	p.Title = title
 	if p.Title == "" {
 		p.Title = fallbackTitle(body, base)
+		// the name of an index file says nothing of the list
+		if isIndex && p.Title == base {
+			p.Title = ""
+		}
 	}
 	if kind == "home" {
 		p.Title = firstNonEmpty(title, s.Config.Title)

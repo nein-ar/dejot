@@ -316,6 +316,28 @@ func pruneEmptyDirs(root string, dirs map[string]bool) {
 	}
 }
 
+// a static file under this directory belongs to what its next element names,
+// and is written only for a site some page of which uses that
+const useDir = "_use/"
+
+// wanted is where a static file goes, and whether it goes anywhere
+func (s *Site) wanted(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, useDir)
+	if !ok {
+		return name, true
+	}
+	use, out, ok := strings.Cut(rest, "/")
+	if !ok {
+		return "", false
+	}
+	for _, p := range s.Pages {
+		if p.Uses(use) {
+			return out, true
+		}
+	}
+	return "", false
+}
+
 func (s *Site) copyStatic(write func(string, []byte) error) error {
 	layers, err := s.Config.StaticLayers()
 	if err != nil {
@@ -323,10 +345,16 @@ func (s *Site) copyStatic(write func(string, []byte) error) error {
 	}
 	// later layers replace earlier files of the same name, so each name is
 	// written once, from the last layer that has it
-	from := make(map[string]fs.FS)
+	type file struct {
+		layer fs.FS
+		name  string
+	}
+	from := make(map[string]file)
 	for _, layer := range layers {
 		err := walkFiles(layer, func(name string) error {
-			from[name] = layer
+			if out, ok := s.wanted(name); ok {
+				from[out] = file{layer, name}
+			}
 			return nil
 		})
 		if err != nil {
@@ -339,7 +367,7 @@ func (s *Site) copyStatic(write func(string, []byte) error) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		data, err := fs.ReadFile(from[name], name)
+		data, err := fs.ReadFile(from[name].layer, from[name].name)
 		if err != nil {
 			return err
 		}

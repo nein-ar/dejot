@@ -118,6 +118,13 @@ func (p *Page) isContainer() bool { return p.Kind != KindPage }
 // code, so that a layout loads only the scripts a page wants
 func (p *Page) Uses(name string) bool { return p.uses[name] }
 
+// Use is how a markup template says that what it wrote needs something more
+// than its own name
+func (p *Page) Use(name string) string {
+	p.use(name)
+	return ""
+}
+
 func (p *Page) use(name string) {
 	if p.uses == nil {
 		p.uses = make(map[string]bool)

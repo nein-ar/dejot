@@ -329,6 +329,14 @@ along with empty directories. A theme switch leaves no stale files.
 
 `Force` ignores the fingerprint. `DryRun` reports without writing.
 
+## Scripts a page needs
+
+A static file at `static/_use/NAME/path` is written to `path` only when some
+page uses `NAME`: the language of a code block or the class a markup template
+took, `code`, `math`, or what a template said with `{{ .Page.Use "NAME" }}`.
+
+A program may add template functions in `Config.Funcs`.
+
 ## Outputs
 
 A theme asks for a feed, a sitemap or `robots.txt` by having a template named

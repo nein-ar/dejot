@@ -1,6 +1,7 @@
 package ssg
 
 import (
+	"html/template"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ func TestThemeFeatures(t *testing.T) {
 		map[string]any{"name": "Second", "url": "/b", "weight": 2},
 		map[string]any{"name": "First", "url": "/a", "weight": 1},
 	}}
+	cfg.Funcs = template.FuncMap{"shout": strings.ToUpper}
 	cfg.Themes = map[string]fs.FS{
 		"parent": fstest.MapFS{
 			"layouts/_default/baseof.html": file(`<title>{{ .Title }}</title>{{ if .Page.Uses "mermaid" }}MERMAID{{ end }}{{ block "main" . }}{{ end }}`),
@@ -29,13 +31,16 @@ func TestThemeFeatures(t *testing.T) {
 			"layouts/_default/list.html": file(`{{ define "main" }}<list n={{ .Paginator.Number }}/{{ .Paginator.Total }} next={{ .Paginator.Next }}>` +
 				`{{ range .Paginator.Pages }}[{{ .Title }}: {{ .Summary }}]{{ end }}</list>{{ end }}`),
 			"layouts/_default/terms.html":            file(`{{ define "main" }}{{ range .Page.Terms }}{{ .Name }}={{ len .Pages }} {{ .Page.RelURL }};{{ end }}{{ end }}`),
-			"layouts/_markup/codeblock-mermaid.html": file(`<div class="mermaid">{{ .Element.Text }}</div>`),
+			"layouts/_markup/codeblock-mermaid.html": file(`<div class="mermaid">{{ .Element.Text }}</div>{{ .Page.Use "extra" }}{{ shout "hi" }}`),
 			"layouts/_markup/link-prev.html":         file(`<prev to="{{ .Element.Destination }}">{{ .Inner }}</prev>`),
 			"layouts/404.html":                       file(`{{ define "main" }}missing{{ end }}`),
 			"layouts/rss.xml":                        file(`<?xml version="1.0"?><rss>{{ range .Page.RegularPages }}<item>{{ .Permalink }}</item>{{ end }}</rss>`),
 			"layouts/sitemap.xml":                    file(`<urlset>{{ range .Site.Pages }}<url>{{ .Permalink }}</url>{{ end }}</urlset>`),
 			"static/theme.css":                       file("parent"),
 			"static/parent.css":                      file("parent"),
+			"static/_use/mermaid/js/m.js":            file("m"),
+			"static/_use/extra/js/x.js":              file("x"),
+			"static/_use/chart/js/c.js":              file("c"),
 		},
 		"child": fstest.MapFS{
 			"theme.toml":              file(`extends = "parent"`),
@@ -64,14 +69,19 @@ func TestThemeFeatures(t *testing.T) {
 	if _, err := site.Build(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "js/c.js")); !os.IsNotExist(err) {
+		t.Errorf("a file of an unused name was written: %v", err)
+	}
 	for name, wants := range map[string][]string{
 		"index.html":              {"<title>Home</title>", "xFirst,Second,"},
 		"posts/index.html":        {"n=1/2", "next=/sub/posts/page/2/", "[A: 😄 doc", "[B: bee]"},
 		"posts/page/2/index.html": {"n=2/2", "[C: sea]"},
-		"posts/a/index.html":      {"MERMAID", `<div class="mermaid">graph TD`, `<prev to="/d">doc</prev>`, `<nav id="TableOfContents"><ul><li><a href="#Part">Part</a></li></ul></nav>`, "😄"},
+		"posts/a/index.html":      {"MERMAID", "HI", `<div class="mermaid">graph TD`, `<prev to="/d">doc</prev>`, `<nav id="TableOfContents"><ul><li><a href="#Part">Part</a></li></ul></nav>`, "😄"},
 		"tags/index.html":         {"Plan 9=2 /sub/tags/plan-9/;"},
 		"tags/plan-9/index.html":  {"[A: ", "[B: bee]"},
 		"404.html":                {"missing"},
+		"js/m.js":                 {"m"},
+		"js/x.js":                 {"x"},
 		"posts/index.xml":         {`<?xml version="1.0"?>`, "<item>https://example.org/sub/posts/a/</item>"},
 		"sitemap.xml":             {"<url>https://example.org/sub/tags/plan-9/</url>"},
 		"theme.css":               {"child"},
@@ -117,4 +127,19 @@ func TestThemeFeatures(t *testing.T) {
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+func TestUntitledIndex(t *testing.T) {
+	cfg, _ := testSite(t)
+	writeFile(t, filepath.Join(cfg.ContentDir, "posts/_index.djot"), "")
+	writeFile(t, filepath.Join(cfg.ContentDir, "posts/a.djot"), "a\n")
+	site, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"posts": "", "posts/a": "a"} {
+		if got := site.GetPage(name).Title; got != want {
+			t.Errorf("title of %s: %q, want %q", name, got, want)
+		}
+	}
 }

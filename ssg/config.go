@@ -5,6 +5,7 @@ package ssg
 
 import (
 	"fmt"
+	htmltmpl "html/template"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -54,6 +55,8 @@ type Config struct {
 	// Symbol gives what :name: stands for, such as an emoji. A program sets it,
 	// so that only one that wants them carries the table.
 	Symbol func(name string) (string, bool) `toml:"-" json:"-"`
+	// Funcs are template functions the program adds to the built in ones
+	Funcs htmltmpl.FuncMap `toml:"-" json:"-"`
 	// Themes are the ones the program carries, by name
 	Themes map[string]fs.FS `toml:"-" json:"-"`
 

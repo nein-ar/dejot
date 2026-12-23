@@ -7,6 +7,7 @@ import (
 	"fmt"
 	htmltmpl "html/template"
 	"io/fs"
+	"maps"
 	"path"
 	"regexp"
 	"sort"
@@ -126,6 +127,7 @@ func (s *Site) loadTemplates() (*templates, error) {
 	sort.Strings(names)
 
 	funcs := s.funcMap()
+	maps.Copy(funcs, s.Config.Funcs)
 	ts.shared = htmltmpl.New("__root__").Funcs(funcs).Option("missingkey=zero")
 	ts.text = texttmpl.New("__root__").Funcs(texttmpl.FuncMap(funcs)).Option("missingkey=zero")
 	for _, name := range names {
