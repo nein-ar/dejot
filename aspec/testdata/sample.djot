@@ -1,0 +1,40 @@
+{.unnumbered}
+# WIRE - a sane chat protocol
+
+WIRE is a text-based, line-oriented chat protocol. It replaces idioms found in IRC, e.g. channels, with a set of orthogonal primitives.  See %-transport_framing-%.
+
+1. Orthogonality -- primitives are independent and composable, with minimal semantic overlap.
+2. Transparency -- all protocol state is explicit.
+
+# Transport
+
+WIRE operates over TCP. TLS is *required* for all non-loopback connections and MUST be 1.3 or higher.
+
+## Framing
+
+Each line ends in a single LF octet. The reference is `ERR code=BADARG` here.
+
+::: note
+Plain TCP is only allowed on loopback.
+:::
+
+### Limits
+
+- The maximum line is 4096 octets, measured on the wire after UTF-8 encoding and before escape processing begins here.
+
+- Overlong lines MUST be rejected.
+
+```
+line = verb *(SP tag) [SP ":" payload] LF
+```
+
+## Errors {#transport_errors}
+
+| code | meaning |
+|------|---------|
+| BADARG | bad argument |
+| TOOLONG | line too long |
+
+# Identifiers
+
+Back to %-transport_errors-%.

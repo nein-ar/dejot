@@ -6,6 +6,63 @@ Djot parser, renderers and `ssg`, a static site generator.
 sections, data, templates, themes and outputs. It has no built in idea of a
 blog, a port tree, a manpage or a package site.
 
+## aspec
+
+`aspec` turns Djot into a plain text specification and checks a spec against
+itself and the code it describes.
+
+```sh
+go build ./cmd/aspec
+aspec render -c aspec.toml spec.djot          # text, laid out like the WIRE spec
+aspec render -f html spec.djot
+aspec check  -c aspec.toml --root . spec.djot # references, ids, outline, width, sync
+aspec check  -c aspec.toml --root . spec.txt  # same for a spec kept as laid out text
+aspec labels spec.djot                        # section ids and their numbers
+aspec config                                  # print the defaults
+```
+
+Headings are numbered from the nesting (1, 1.1, 1.1.1). A heading's id is the
+slug of its title joined to its parent's id, or an explicit `{#id}` on the
+line above it. `%-id-%` anywhere in the text becomes `Sect.  1.2`. A heading
+marked `{.unnumbered}` takes no number. `%- include file -%` and
+`%-name = "value"-%` work as before, and `%-name-%` prints a variable.
+
+Layout is configured in the `[text]` table, a file only names what it
+changes, and `--set key=value` overrides one key from the command line:
+
+```toml
+[text]
+width = 72          # columns, banners included
+indent = 2          # columns per heading level
+banner = "="        # level 1 rule, empty for none
+label_format = "Sect.  %s"
+title_sep = " -- "
+sentence_gap = 2    # spaces after a sentence, 1 keeps single spacing
+bullet = "-  "
+strong = "upper"    # upper, star or none
+admonitions = ["note", "warning"]  # ::: note divs become "NOTE:" blocks
+```
+
+`[check]` ties the spec to code. Each `[[check.sync]]` names a regexp for the
+spec and one or more `[[check.sync.code]]` globs and regexps for code, and
+reports a name that is on one side only:
+
+```toml
+[[check.sync]]
+name = "error codes"
+spec = '\bERR code=([A-Z]+)'
+need = "code"       # code: spec names must exist in code, spec: the reverse, both
+ignore = ["KNOWNGAP"]
+  [[check.sync.code]]
+  glob = "pkg/**/*.go"
+  regex = 'sendErr\("([A-Z]+)"'
+```
+
+A spec kept as laid out text, like WIRE, only uses aspec for its macros. For
+that form `check` verifies that every `%- id = "Sect.  N" -%` definition
+agrees with the heading below it, that numbers run without gaps, that every
+reference is defined, and that no line passes the width limit.
+
 ## Library
 
 ```go

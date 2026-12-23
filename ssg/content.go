@@ -11,7 +11,6 @@ import (
 
 	"github.com/nein-ar/dejot/aspec"
 	"github.com/nein-ar/dejot/params"
-	"github.com/nein-ar/dejot/parser"
 	"github.com/nein-ar/dejot/render/html"
 )
 
@@ -382,13 +381,12 @@ func renderDjot(body []byte, baseDir string) (string, error) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return "", nil
 	}
-	expanded, _, err := aspec.ExpandSource(body, baseDir)
+	doc, err := aspec.Compile(body, baseDir, aspec.Default())
 	if err != nil {
 		return "", err
 	}
-	doc := parser.Parse(expanded)
 	var buf bytes.Buffer
-	if err := html.NewHTMLRenderer(doc, params.Params{}).Render(&buf); err != nil {
+	if err := html.NewHTMLRenderer(doc.AST, params.Params{}).Render(&buf); err != nil {
 		return "", err
 	}
 	return buf.String(), nil
