@@ -3,11 +3,16 @@ package ssg
 import (
 	"bytes"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nein-ar/dejot/aspec"
 	"github.com/nein-ar/dejot/params"
@@ -24,7 +29,7 @@ func New(cfg *Config) *Site {
 	return &Site{
 		Config:    cfg,
 		Data:      make(map[string]any),
-		Menus:     cfg.Menus,
+		Menus:     menus(cfg.Menus),
 		execCache: newCommandCache(filepath.Join(cfg.CacheDir, "exec")),
 		depHashes: make(map[string]string),
 	}
@@ -46,10 +51,10 @@ func (s *Site) AddPage(p *Page) *Site {
 	if p.Params == nil {
 		p.Params = make(map[string]any)
 	}
-	p.synthetic = true
 	if p.Kind == "" {
 		p.Kind = "page"
 	}
+	p.site = s
 	if p.Path == "" {
 		p.Path = pagePathFromRel(p.RelPath, p.Params, s.Config)
 	}
@@ -58,9 +63,6 @@ func (s *Site) AddPage(p *Page) *Site {
 	}
 	if p.RelURL == "" {
 		p.RelURL = s.relURL(p.URL)
-	}
-	if p.Content == "" && len(p.Raw) > 0 {
-		// Deferred until the build is known to be necessary.
 	}
 	s.Pages = append(s.Pages, p)
 	return s
@@ -103,6 +105,15 @@ func (s *Site) loadContent() error {
 		return nil
 	}
 
+	ignore := make([]*regexp.Regexp, len(s.Config.IgnoreFiles))
+	for i, expr := range s.Config.IgnoreFiles {
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return fmt.Errorf("ignore_files %q: %w", expr, err)
+		}
+		ignore[i] = re
+	}
+
 	var pages []*Page
 	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -123,11 +134,17 @@ func (s *Site) loadContent() error {
 		if err != nil {
 			return err
 		}
-		pge, err := s.loadPage(p, filepath.ToSlash(rel))
+		rel = filepath.ToSlash(rel)
+		for _, re := range ignore {
+			if re.MatchString(rel) {
+				return nil
+			}
+		}
+		pge, err := s.loadPage(p, rel)
 		if err != nil {
 			return err
 		}
-		if pge.Draft {
+		if (pge.Draft && !s.Config.BuildDrafts) || (pge.Date.After(time.Now()) && !s.Config.BuildFuture) {
 			return nil
 		}
 		pages = append(pages, pge)
@@ -137,8 +154,12 @@ func (s *Site) loadContent() error {
 		return err
 	}
 
-	s.Pages = append(s.Pages, pages...)
-	s.buildTree()
+	if s.Config.GitInfo {
+		if err := dateFromGit(dir, pages); err != nil {
+			return err
+		}
+	}
+	s.Pages = s.buildTree(append(s.Pages, pages...))
 	return nil
 }
 
@@ -212,6 +233,8 @@ func (s *Site) loadPage(filename, rel string) (*Page, error) {
 	p.Updated = updated
 	p.Params = pageParams
 	p.Raw = body
+	p.Summary = stringValue(fm["summary"])
+	p.site = s
 
 	if rawURL := stringValue(fm["url"]); rawURL != "" {
 		p.Path, p.URL, _ = normalizeURL(rawURL, s.Config.UglyURLs)
@@ -269,112 +292,68 @@ func urlFromPath(p string) string {
 	return "/" + p
 }
 
+// relURL puts the path of the base URL in front, for sites not at the root
 func (s *Site) relURL(u string) string {
-	base := strings.TrimSuffix(s.Config.BaseURL, "/")
-	if base == "" || u == "" {
+	if u == "" || isRemote(u) || strings.HasPrefix(u, "//") {
 		return u
 	}
-	if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+	base, err := url.Parse(s.Config.BaseURL)
+	if err != nil {
 		return u
 	}
-	return base + "/" + strings.TrimPrefix(u, "/")
+	return strings.TrimSuffix(base.Path, "/") + "/" + strings.TrimPrefix(u, "/")
 }
 
-func (s *Site) buildTree() {
-	for _, p := range s.Pages {
-		p.Parent = nil
-		p.Section = nil
-		p.Children = nil
-		p.Pages = nil
+// menus orders the configured menu entries by weight
+func menus(conf map[string]any) map[string][]MenuEntry {
+	out := make(map[string][]MenuEntry, len(conf))
+	for name, v := range conf {
+		items, _ := v.([]any)
+		entries := make([]MenuEntry, 0, len(items))
+		for _, item := range items {
+			m, _ := item.(map[string]any)
+			entries = append(entries, MenuEntry{
+				Identifier: stringValue(m["identifier"]),
+				Name:       stringValue(m["name"]),
+				URL:        stringValue(m["url"]),
+				Weight:     intValue(m["weight"]),
+			})
+		}
+		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Weight < entries[j].Weight })
+		out[name] = entries
 	}
-	pages := make([]*Page, 0, len(s.Pages))
-	seen := make(map[string]bool, len(s.Pages))
-	for _, p := range s.Pages {
-		if p.Path == "" {
-			p.Path = pathFromRel(p.RelPath, s.Config)
-		}
-		if p.URL == "" {
-			p.URL = urlFromPath(p.Path)
-		}
-		if p.RelURL == "" {
-			p.RelURL = s.relURL(p.URL)
-		}
-		if seen[p.Path] {
+	return out
+}
+
+// dateFromGit sets the time a page was updated to that of the last commit
+// that touched its file
+func dateFromGit(dir string, pages []*Page) error {
+	out, err := exec.Command("git", "-C", dir, "log", "--relative", "--name-only", "--format=%x00%ct", "--", ".").Output()
+	if err != nil {
+		return fmt.Errorf("git_info: git log in %s: %w", dir, err)
+	}
+	when := make(map[string]time.Time)
+	for _, commit := range strings.Split(string(out), "\x00") {
+		lines := strings.Split(commit, "\n")
+		stamp, err := strconv.ParseInt(strings.TrimSpace(lines[0]), 10, 64)
+		if err != nil {
 			continue
 		}
-		seen[p.Path] = true
-		pages = append(pages, p)
-	}
-	s.Pages = pages
-
-	byPath := make(map[string]*Page, len(pages))
-	var home *Page
-	for _, p := range pages {
-		byPath[p.Path] = p
-		if p.Kind == "home" && home == nil {
-			home = p
-		}
-	}
-	if home == nil {
-		// A site is not required to have a home page. If one is wanted it
-		// should be content/_index.djot or an explicit programmatic page.
-		s.Home = nil
-	} else {
-		s.Home = home
-	}
-
-	for _, p := range pages {
-		if p == home {
-			continue
-		}
-		// The nearest ancestor page. For pretty URLs the ancestor of
-		// posts/hello/index.html is posts/index.html, then index.html.
-		parentPath := p.Path
-		for {
-			dir := path.Dir(parentPath)
-			if path.Base(parentPath) == "index.html" {
-				dir = path.Dir(dir)
-			}
-			if dir == "." || dir == "/" || dir == "" {
-				parentPath = "index.html"
-			} else {
-				parentPath = path.Join(dir, "index.html")
-			}
-			if parentPath == p.Path {
-				parentPath = "index.html"
-			}
-			if parent, ok := byPath[parentPath]; ok {
-				p.Parent = parent
-				parent.addChild(p)
-				if parent.isSection() {
-					p.Section = parent
-				} else if parent.Section != nil {
-					p.Section = parent.Section
-				}
-				break
-			}
-			if parentPath == "index.html" {
-				if home != nil {
-					p.Parent = home
-					home.addChild(p)
-				}
-				break
+		for _, file := range lines[1:] {
+			if _, seen := when[file]; !seen && file != "" {
+				when[file] = time.Unix(stamp, 0)
 			}
 		}
 	}
-
-	// A page whose path is a prefix of another page is structurally a
-	// container even when its front matter did not declare one.
 	for _, p := range pages {
-		if len(p.Children) > 0 && p.Kind == "page" {
-			p.Kind = "section"
+		if t, ok := when[p.RelPath]; ok {
+			p.Updated = t
+			if p.Date.IsZero() {
+				p.Date = t
+			}
 		}
 	}
-	for _, p := range pages {
-		sortPages(p.Pages)
-		sortPages(p.Children)
-	}
-	sortPages(s.Pages)
+	return nil
 }
 
 func renderDjot(body []byte, baseDir string) (string, error) {

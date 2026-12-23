@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,7 +62,7 @@ func (s *Site) execCommand(args ...any) (string, error) {
 		return "", fmt.Errorf("exec needs a command")
 	}
 
-	ts, err := s.templateSet()
+	ts, err := s.templates()
 	if err != nil {
 		return "", err
 	}
@@ -304,32 +305,31 @@ func (c *commandCache) GC() error {
 	return nil
 }
 
-func (s *Site) templateCommandDeps() []string {
+func (s *Site) templateCommandDeps() ([]string, error) {
+	layers, err := s.Config.layoutLayers()
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]bool)
 	var specs []string
-	dirs := []string{s.Config.LayoutsDir}
-	for _, theme := range s.Config.ThemeChain() {
-		dirs = append(dirs, filepath.Join(theme, "layouts"))
-	}
-	for _, dir := range dirs {
-		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() {
-				return nil
-			}
-			data, err := os.ReadFile(path)
+	for _, layer := range layers {
+		err := walkFiles(layer, func(name string) error {
+			data, err := fs.ReadFile(layer, name)
 			if err != nil {
-				return nil
+				return err
 			}
 			for _, m := range depPattern.FindAllSubmatch(data, -1) {
-				spec := string(m[1])
-				if !seen[spec] {
+				if spec := string(m[1]); !seen[spec] {
 					seen[spec] = true
 					specs = append(specs, spec)
 				}
 			}
 			return nil
 		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	sort.Strings(specs)
-	return specs
+	return specs, nil
 }

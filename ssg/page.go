@@ -2,7 +2,10 @@ package ssg
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	htmltmpl "html/template"
 	"path"
 	"sort"
 	"strings"
@@ -13,16 +16,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Kinds of page
+const (
+	KindHome     = "home"
+	KindSection  = "section"
+	KindPage     = "page"
+	KindTaxonomy = "taxonomy" // lists the terms of a taxonomy
+	KindTerm     = "term"     // lists the pages of one term
+)
+
 // Page is one rendered document. Content pages are loaded from disk; pages may
 // also be added programmatically, which is what data driven generators do.
 type Page struct {
 	// Identity
 	Title   string
-	Kind    string // home, section or page
+	Kind    string
 	Layout  string
 	Path    string // output path without a leading slash, e.g. posts/hello/index.html
 	URL     string // root relative URL, e.g. /posts/hello/
-	RelURL  string // URL relative to Site.BaseURL
+	RelURL  string // URL under the path of the base URL
 	RelPath string // source path relative to the content directory
 
 	// Metadata
@@ -35,6 +47,14 @@ type Page struct {
 	// Content
 	Raw     []byte
 	Content string // rendered HTML
+	Summary string // plain text
+	TOC     htmltmpl.HTML
+
+	// Load produces the content when the page is written and not before, for
+	// sites too large to hold. Version stands for its result in the build
+	// fingerprint.
+	Load    func() (string, error)
+	Version string
 
 	// Tree
 	Parent   *Page
@@ -42,10 +62,21 @@ type Page struct {
 	Pages    []*Page
 	Children []*Page
 
+	// Terms of a taxonomy page, by term
+	Terms []*Term
+
 	// Source is the absolute source file, when the page came from disk.
 	Source string
 
-	synthetic bool
+	site *Site
+	uses map[string]bool
+}
+
+// Term is one value of a taxonomy and the pages that carry it
+type Term struct {
+	Name  string
+	Page  *Page
+	Pages []*Page
 }
 
 // Site is the in-memory representation used while building.
@@ -54,29 +85,98 @@ type Site struct {
 	Pages  []*Page
 	Home   *Page
 	Data   map[string]any
-	Menus  map[string]any
+	Menus  map[string][]MenuEntry
 
 	outputs   []outputSpec
-	ts        *templateSet
+	ts        *templates
 	execCache *commandCache
 
 	depMu     sync.Mutex
 	depHashes map[string]string
 }
 
+// MenuEntry is one link of a configured menu
+type MenuEntry struct {
+	Identifier string
+	Name       string
+	URL        string
+	Weight     int
+}
+
 func newPage() *Page {
 	return &Page{Params: make(map[string]any)}
 }
 
-func (p *Page) addChild(c *Page) {
-	p.Children = append(p.Children, c)
-	p.Pages = append(p.Pages, c)
+func (p *Page) IsHome() bool    { return p.Kind == KindHome }
+func (p *Page) IsPage() bool    { return p.Kind == KindPage }
+func (p *Page) IsSection() bool { return p.Kind == KindSection }
+
+// isContainer reports whether the page lists others
+func (p *Page) isContainer() bool { return p.Kind != KindPage }
+
+// Uses reports whether the content needs something, such as mermaid, math or
+// code, so that a layout loads only the scripts a page wants
+func (p *Page) Uses(name string) bool { return p.uses[name] }
+
+func (p *Page) use(name string) {
+	if p.uses == nil {
+		p.uses = make(map[string]bool)
+	}
+	p.uses[name] = true
 }
 
-// isSection reports whether the page is a container. Sections and the home
-// page are containers; ordinary pages are leaves.
-func (p *Page) isSection() bool {
-	return p.Kind == "home" || p.Kind == "section"
+// RegularPages are the children that are not themselves lists
+func (p *Page) RegularPages() []*Page {
+	var out []*Page
+	for _, c := range p.Pages {
+		if c.Kind == KindPage {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Sections are the children that are sections
+func (p *Page) Sections() []*Page {
+	var out []*Page
+	for _, c := range p.Pages {
+		if c.Kind == KindSection {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Base is the name of the source file without its extension, or of the
+// directory for an index
+func (p *Page) Base() string {
+	rel := strings.TrimSuffix(p.RelPath, path.Ext(p.RelPath))
+	base := path.Base(rel)
+	if p.site != nil && base == p.site.Config.IndexFile {
+		base = path.Base(path.Dir(rel))
+	}
+	if base == "." {
+		return ""
+	}
+	return base
+}
+
+// ID is stable for as long as the page stays where it is
+func (p *Page) ID() string {
+	key := p.RelPath
+	if key == "" {
+		key = p.Path
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:16])
+}
+
+// Permalink is the URL with the base URL in front
+func (p *Page) Permalink() string {
+	if p.site == nil {
+		return p.URL
+	}
+	return p.site.absURL(p.URL)
 }
 
 // sortPages gives a deterministic order: weight first, then newest, then title.
@@ -283,3 +383,40 @@ func (s *Site) LanguageCode() string {
 	return s.Config.LanguageCode
 }
 func (s *Site) Params() map[string]any { return s.Config.Params }
+
+// Sections are the top level sections
+func (s *Site) Sections() []*Page {
+	if s.Home == nil {
+		return nil
+	}
+	return s.Home.Sections()
+}
+
+// RegularPages are all pages that are not lists, in order
+func (s *Site) RegularPages() []*Page {
+	var out []*Page
+	for _, p := range s.Pages {
+		if p.Kind == KindPage {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// GetPage finds a page by its place in the content tree, such as /posts
+func (s *Site) GetPage(name string) *Page {
+	want := strings.Trim(name, "/")
+	for _, p := range s.Pages {
+		rel := strings.TrimSuffix(p.RelPath, path.Ext(p.RelPath))
+		if path.Base(rel) == s.Config.IndexFile {
+			rel = path.Dir(rel)
+		}
+		if rel == "." {
+			rel = ""
+		}
+		if rel == want {
+			return p
+		}
+	}
+	return nil
+}

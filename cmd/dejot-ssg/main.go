@@ -3,10 +3,7 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -43,32 +40,38 @@ func main() {
 			},
 			{
 				Name:  "serve",
-				Usage: "build and serve the site",
-				Flags: append(configFlags(true), &cli.StringFlag{Name: "addr", Value: ":1313", Usage: "listen address"}),
+				Usage: "build and serve the site, building again as it changes",
+				Flags: append(configFlags(false), &cli.StringFlag{Name: "addr", Value: "127.0.0.1:1313", Usage: "listen address"}),
 				Action: func(ctx context.Context, cmd *cli.Command) error {
+					load := func() (*ssg.Site, error) {
+						cfg, err := configFromFlags(cmd)
+						if err != nil {
+							return nil, err
+						}
+						return ssg.Load(cfg)
+					}
+					return ssg.Serve(ctx, cmd.String("addr"), load, cmd.String("config"))
+				},
+			},
+			{
+				Name:      "new",
+				Usage:     "start a content file from an archetype",
+				ArgsUsage: "PATH",
+				Flags:     configFlags(false),
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					if cmd.Args().Len() != 1 {
+						return fmt.Errorf("new takes one path, such as posts/hello")
+					}
 					cfg, err := configFromFlags(cmd)
 					if err != nil {
 						return err
 					}
-					site, err := ssg.Load(cfg)
+					dst, err := ssg.NewContent(cfg, cmd.Args().First())
 					if err != nil {
 						return err
 					}
-					res, err := site.BuildWithOptions(ssg.BuildOptions{Force: cmd.Bool("force")})
-					if err != nil {
-						return err
-					}
-					report(res)
-
-					log.Printf("serving %s on %s", cfg.OutputDir, cmd.String("addr"))
-					srv := &http.Server{Addr: cmd.String("addr"), Handler: http.FileServer(http.Dir(cfg.OutputDir))}
-					go func() {
-						if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-							log.Printf("server: %v", err)
-						}
-					}()
-					<-ctx.Done()
-					return srv.Shutdown(context.Background())
+					fmt.Println(dst)
+					return nil
 				},
 			},
 			{

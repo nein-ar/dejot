@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -70,11 +71,14 @@ func (s *Site) BuildWithOptions(opts BuildOptions) (BuildResult, error) {
 	}
 
 	s.resetDependencyHashes()
-	s.buildTree()
-	sort.SliceStable(s.Pages, func(i, j int) bool { return s.Pages[i].Path < s.Pages[j].Path })
+	s.ts = nil
+	s.Pages = s.buildTree(s.Pages)
 
 	m := loadManifest(manifestPath(s.Config))
-	fp := s.fingerprint()
+	fp, err := s.fingerprint()
+	if err != nil {
+		return result, err
+	}
 	result.Fingerprint = fp
 
 	if !opts.Force && m.Fingerprint == fp && m.complete(s.Config.OutputDir) {
@@ -83,19 +87,29 @@ func (s *Site) BuildWithOptions(opts BuildOptions) (BuildResult, error) {
 		return result, nil
 	}
 
-	ts, err := s.templateSet()
+	ts, err := s.templates()
 	if err != nil {
 		return result, err
 	}
 
-	// Djot work happens only after the cache has failed to prove a no-op.
+	// taxonomy pages come and go with the content, so they are made anew and
+	// never kept among the pages of the site
+	own := s.Pages
+	defer func() { s.Pages = own }()
+	if len(s.Config.Taxonomies) > 0 {
+		made := s.taxonomyPages(own)
+		s.Pages = s.buildTree(append(append([]*Page{}, own...), made...))
+		attachTerms(s.Pages)
+	}
+	sort.SliceStable(s.Pages, func(i, j int) bool { return s.Pages[i].Path < s.Pages[j].Path })
+
+	// Djot work happens only after the cache has failed to prove a no-op, and
+	// all of it before any layout, since lists show the pages they list
 	for _, p := range s.Pages {
-		if len(p.Raw) > 0 && p.Content == "" {
-			content, err := renderDjot(p.Raw, sourceDir(p))
-			if err != nil {
+		if p.Load == nil && p.Content == "" {
+			if err := s.renderContent(p, ts); err != nil {
 				return result, fmt.Errorf("ssg: %s: %w", p.Source, err)
 			}
-			p.Content = content
 		}
 	}
 
@@ -142,22 +156,45 @@ func (s *Site) BuildWithOptions(opts BuildOptions) (BuildResult, error) {
 		return nil
 	}
 
-	if err := s.copyStatic(write, touched, next); err != nil {
+	if err := s.copyStatic(write); err != nil {
 		return result, err
 	}
 
+	emit := func(p *Page) error {
+		if p.Load != nil {
+			content, err := p.Load()
+			if err != nil {
+				return fmt.Errorf("ssg: %s: %w", p.Path, err)
+			}
+			p.Content = content
+			defer func() { p.Content = "" }()
+		}
+		for _, o := range s.paginate(p) {
+			ctx := s.context(p)
+			ctx.Paginator = o.paginator
+			out, err := s.renderPage(p, ctx, ts)
+			if err != nil {
+				return err
+			}
+			if err := write(o.path, out); err != nil {
+				return err
+			}
+			result.Pages++
+		}
+		return nil
+	}
 	for _, p := range s.Pages {
-		out, err := s.renderPage(p, ts)
-		if err != nil {
+		if err := emit(p); err != nil {
 			return result, err
 		}
-		if err := write(p.Path, out); err != nil {
+	}
+	if missing := s.notFoundPage(ts); missing != nil {
+		if err := emit(missing); err != nil {
 			return result, err
 		}
-		result.Pages++
 	}
 
-	for _, spec := range s.outputs {
+	for _, spec := range append(s.siteOutputs(ts), s.outputs...) {
 		data := spec.Data
 		if spec.Template != "" {
 			name := ts.lookup(spec.Template)
@@ -202,6 +239,48 @@ func (s *Site) BuildWithOptions(opts BuildOptions) (BuildResult, error) {
 	return result, nil
 }
 
+const notFoundName = "404"
+
+// notFoundPage is the page a host shows for a missing path, made when the
+// theme has a layout for it and the content has none
+func (s *Site) notFoundPage(ts *templates) *Page {
+	at := notFoundName + ".html"
+	if !ts.has(notFoundName) {
+		return nil
+	}
+	for _, p := range s.Pages {
+		if p.Path == at {
+			return nil
+		}
+	}
+	p := newPage()
+	p.site, p.Kind, p.Layout, p.Title = s, KindPage, notFoundName, notFoundName
+	p.Path, p.URL = at, "/"+at
+	p.RelURL = s.relURL(p.URL)
+	return p
+}
+
+// siteOutputs are the files besides pages that a theme asks for by having a
+// template of their name: feeds of every list, a sitemap and robots.txt
+func (s *Site) siteOutputs(ts *templates) []outputSpec {
+	var out []outputSpec
+	if ts.has("rss.xml") {
+		for _, p := range s.Pages {
+			if p.isContainer() {
+				out = append(out, outputSpec{
+					Path: path.Join(path.Dir(p.Path), "index.xml"), Template: "rss.xml", Context: s.context(p),
+				})
+			}
+		}
+	}
+	for _, name := range []string{"sitemap.xml", "robots.txt"} {
+		if ts.has(name) {
+			out = append(out, outputSpec{Path: name, Template: name, Context: s.context(s.Home)})
+		}
+	}
+	return out
+}
+
 func sourceDir(p *Page) string {
 	if p.Source != "" {
 		return filepath.Dir(p.Source)
@@ -237,47 +316,41 @@ func pruneEmptyDirs(root string, dirs map[string]bool) {
 	}
 }
 
-func (s *Site) copyStatic(write func(string, []byte) error, touched map[string]bool, next *manifest) error {
-	roots := make([]string, 0, 2)
-	for _, theme := range s.Config.ThemeChain() {
-		roots = append(roots, filepath.Join(theme, "static"))
+func (s *Site) copyStatic(write func(string, []byte) error) error {
+	layers, err := s.Config.StaticLayers()
+	if err != nil {
+		return err
 	}
-	if s.Config.StaticDir != "" {
-		roots = append(roots, s.Config.StaticDir)
-	}
-	roots = append(roots, s.Config.StaticDirs...)
-	for _, root := range roots {
-		if _, err := os.Stat(root); os.IsNotExist(err) {
-			continue
-		}
-		err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				return nil
-			}
-			if strings.HasPrefix(info.Name(), ".") {
-				return nil
-			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return err
-			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			return write(filepath.ToSlash(rel), data)
+	// later layers replace earlier files of the same name, so each name is
+	// written once, from the last layer that has it
+	from := make(map[string]fs.FS)
+	for _, layer := range layers {
+		err := walkFiles(layer, func(name string) error {
+			from[name] = layer
+			return nil
 		})
 		if err != nil {
+			return err
+		}
+	}
+	names := make([]string, 0, len(from))
+	for name := range from {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		data, err := fs.ReadFile(from[name], name)
+		if err != nil {
+			return err
+		}
+		if err := write(name, data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Site) fingerprint() string {
+func (s *Site) fingerprint() (string, error) {
 	h := sha256.New()
 	add := func(format string, values ...any) {
 		fmt.Fprintf(h, format, values...)
@@ -285,91 +358,87 @@ func (s *Site) fingerprint() string {
 	}
 
 	add("version:%s", manifestVersion)
-	cfgJSON, _ := json.Marshal(s.Config)
-	add("config:%s", cfgJSON)
-	dataJSON, _ := json.Marshal(s.Data)
-	add("data:%s", dataJSON)
-	menuJSON, _ := json.Marshal(s.Menus)
-	add("menus:%s", menuJSON)
-
-	for _, theme := range s.Config.ThemeChain() {
-		hashTree(h, filepath.Join(theme, "layouts"))
-		hashTree(h, filepath.Join(theme, "static"))
-	}
-	hashTree(h, s.Config.LayoutsDir)
-	hashTree(h, s.Config.ContentDir)
-	hashTree(h, s.Config.DataDir)
-	hashTree(h, s.Config.StaticDir)
-	for _, dir := range s.Config.StaticDirs {
-		hashTree(h, dir)
-	}
-
-	depSpecs := append([]string{}, s.Config.CommandDeps...)
-	depSpecs = append(depSpecs, s.templateCommandDeps()...)
-	sort.Strings(depSpecs)
-	lastDep := ""
-	for _, spec := range depSpecs {
-		if spec == lastDep {
-			continue
+	for _, value := range []any{s.Config, s.Data, s.Menus} {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("ssg: fingerprint: %w", err)
 		}
-		lastDep = spec
+		add("%s", encoded)
+	}
+
+	layouts, err := s.Config.layoutLayers()
+	if err != nil {
+		return "", err
+	}
+	static, err := s.Config.StaticLayers()
+	if err != nil {
+		return "", err
+	}
+	for _, layer := range append(layouts, static...) {
+		if err := hashLayer(h, layer); err != nil {
+			return "", err
+		}
+	}
+	for _, dir := range []string{s.Config.ContentDir, s.Config.DataDir} {
+		if _, err := os.Stat(dir); err == nil {
+			if err := hashLayer(h, os.DirFS(dir)); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	deps, err := s.templateCommandDeps()
+	if err != nil {
+		return "", err
+	}
+	deps = append(deps, s.Config.CommandDeps...)
+	sort.Strings(deps)
+	for _, spec := range uniq(deps).([]string) {
 		add("cmd-dep:%s:%s", spec, s.hashDependency(Dependency{Spec: spec}))
 	}
 
 	for _, p := range s.Pages {
-		add("page:%s|%s|%s|%s|%d|%d|%t", p.Path, p.Kind, p.Layout, p.Title, p.Weight, p.Date.Unix(), p.Draft)
-		params, _ := json.Marshal(p.Params)
+		add("page:%s|%s|%s|%s|%d|%d|%t|%s", p.Path, p.Kind, p.Layout, p.Title, p.Weight, p.Date.Unix(), p.Draft, p.Version)
+		params, err := json.Marshal(p.Params)
+		if err != nil {
+			return "", fmt.Errorf("ssg: %s: front matter: %w", p.Path, err)
+		}
 		add("params:%s", params)
 		add("raw:%s", p.Raw)
-		if len(p.Raw) == 0 {
+		if len(p.Raw) == 0 && p.Load == nil {
 			add("content:%s", p.Content)
 		}
 	}
 	for _, out := range s.outputs {
 		add("out:%s|%s", out.Path, out.Template)
 		if out.Template != "" {
-			ctx, _ := json.Marshal(out.Context)
+			ctx, err := json.Marshal(out.Context)
+			if err != nil {
+				return "", fmt.Errorf("ssg: output %s: %w", out.Path, err)
+			}
 			add("ctx:%s", ctx)
 		} else {
 			add("bytes:%s", out.Data)
 		}
 	}
-	return hexHash(h)
+	return hexHash(h), nil
 }
 
 func hexHash(h hash.Hash) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func hashTree(h hash.Hash, dir string) {
-	if dir == "" {
-		return
-	}
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return
-	}
-	var files []string
-	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(info.Name(), ".") {
-			return nil
-		}
-		files = append(files, p)
-		return nil
-	})
-	sort.Strings(files)
-	for _, p := range files {
-		rel, _ := filepath.Rel(dir, p)
-		data, err := os.ReadFile(p)
+func hashLayer(h hash.Hash, layer fs.FS) error {
+	return walkFiles(layer, func(name string) error {
+		data, err := fs.ReadFile(layer, name)
 		if err != nil {
-			continue
+			return err
 		}
-		fmt.Fprintf(h, "file:%s:%d:", filepath.ToSlash(rel), len(data))
+		fmt.Fprintf(h, "file:%s:%d:", name, len(data))
 		h.Write(data)
 		h.Write([]byte{0})
-	}
+		return nil
+	})
 }
 
 // ReadOutput is a small convenience for callers that need a rendered file
@@ -395,7 +464,7 @@ func WriteTree(root string, files map[string][]byte) error {
 
 // DetectChanges reports the fingerprint that a build would use. It is handy
 // for watch loops that want to say "nothing changed" without rendering.
-func (s *Site) DetectChanges() string {
+func (s *Site) DetectChanges() (string, error) {
 	s.resetDependencyHashes()
 	return s.fingerprint()
 }

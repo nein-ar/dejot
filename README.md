@@ -3,8 +3,8 @@
 Djot parser, renderers and `ssg`, a static site generator.
 
 `ssg` works as a library and as the `dejot-ssg` binary. It handles pages,
-sections, data, templates, themes and outputs. It has no built in idea of a
-blog, a port tree, a manpage or a package site.
+sections, taxonomies, data, templates, themes and outputs. It has no built in
+idea of a blog, a port tree, a manpage or a package site.
 
 ## aspec
 
@@ -97,9 +97,14 @@ if result.Skipped {
 ```sh
 go build ./cmd/dejot-ssg
 ./dejot-ssg build --config ssg.toml
-./dejot-ssg serve --config ssg.toml --addr :1313
+./dejot-ssg serve --config ssg.toml --addr 127.0.0.1:1313
+./dejot-ssg new --config ssg.toml posts/hello
 ./dejot-ssg render page.djot
 ```
+
+A program may set `Config.Symbol` to say what `:name:` stands for, such as
+emoji. `serve` builds again when a source changes. `new` writes a content file from
+`archetypes/<section>.djot`, else `archetypes/default.djot`.
 
 ## Configuration
 
@@ -119,9 +124,22 @@ ugly_urls = false
 extensions = [".djot"]
 index_file = "_index"
 
+archetypes_dir = "archetypes"
+
+taxonomies = ["tags"]       # front matter lists that get term pages
+paginate = 10               # split longer lists, 0 never
+footnote_return = "↩︎"       # text of the link back from a footnote
+git_info = false            # date pages from their last commit
+ignore_files = []           # expressions of content paths to skip
+build_drafts = false
+build_future = false
+
 allow_commands = false
 command_timeout_seconds = 60
 command_deps = []
+
+[menus]
+main = [ { name = "About", url = "/about/", weight = 1 } ]
 
 [params]
 anything = "read from .Site.Params.anything"
@@ -188,33 +206,53 @@ literals.
 Templates are Go `html/template` files under `layouts/` and
 `themes/<theme>/layouts/`. The project `layouts/` directory wins when both have
 a file with the same name. A page picks a layout from front matter `layout`,
-then from its kind:
+then `<section>/<kind>`, `<section>/single` or `<section>/list`, then its kind:
 
 - `home`: `home`, `index`, `_default/home`, `_default/index`, `_default/list`
 - `section`: `list`, `section`, `_default/list`
+- `taxonomy`: `terms`, `_default/terms`, `_default/list`
+- `term`: `term`, `_default/term`, `_default/list`
 - `page`: `single`, `page`, `_default/single`
 
-If `_default/base.html` exists, the selected layout renders first and its result
-becomes `.Body` inside the base template. Set `no_base = true` in front matter
-to skip that step.
+If a base exists (`_default/baseof.html` or `_default/base.html`), the layout
+renders first. Its result is `.Body` in the base, and what it `define`s
+replaces the `block`s of the base. Set `no_base = true` in front matter to skip
+the base. Templates under `partials/` and `_markup/` are shared; all others are
+layouts and see only their own definitions.
 
 The context contains:
 
 | Field | Meaning |
 | --- | --- |
 | `.Site` | `Title`, `Description`, `BaseURL`, `Params`, `Data`, `Pages`, `Home`, `Menus` |
-| `.Page` | `Title`, `Kind`, `Layout`, `Path`, `URL`, `RelURL`, `Params`, `Date`, `Content` |
+| `.Page` | `Title`, `Kind`, `Layout`, `Path`, `URL`, `RelURL`, `Permalink`, `Params`, `Date`, `Updated`, `Content`, `Summary`, `TOC`, `ID`, `Base`, `RegularPages`, `Sections`, `Parent`, `Terms`, `Uses NAME` |
 | `.Content` | the page content as safe HTML |
 | `.Body` | the rendered layout, used by the base template |
 | `.Data` | `.Site.Data` |
 | `.Params` | `.Page.Params` |
 | `.Pages` | child pages of the current section |
+| `.Paginator` | `Pages`, `Number`, `Total`, `Prev`, `Next` of the part of a list being written |
 
 Functions include `dict`, `list`, `default`, string helpers, `href`, `asset`,
 `absURL`, `relURL`, `json`, `safeHTML`, `safeURL`, `date`, `formatTime`,
 `timeAgo`, `within`, `formatBytes`, `formatDuration`, `plural`, `percent`, `min`,
 `max`, `first`, `last`, `reverse`, `sortBy`, `where`, `uniq`, `partial`,
-`urlquery`, `exec`, `dep` and `djot`.
+`urlquery`, `urlize`, `errorf`, `exec`, `dep` and `djot`. `.Site` also has
+`Sections`, `RegularPages` and `GetPage`.
+
+## Markup templates
+
+A theme renders an element its own way with a template named after it:
+`_markup/<kind>.html`, or `_markup/<kind>-<name>.html` for one language of a
+code block or one class. The kinds are `codeblock`, `div`, `span`, `link`,
+`image`, `symbol` and `heading`. So `_markup/codeblock-mermaid.html` draws
+` ```mermaid ` blocks and `_markup/link-preview.html` draws
+`[text](url){.preview}`.
+
+The template gets `.Element` (`Text`, `Lang`, `Classes`, `Attrs`, `ID`,
+`Level`, `Destination`), `.Inner` (the rendered children), `.Ordinal`, `.Page`
+and `.Site`. The page records the name, so a base loads a script only where it
+is wanted: `{{ if .Page.Uses "mermaid" }}`. `code` and `math` are recorded too.
 
 `href CURRENT TARGET` makes a root relative link relative to the current output
 path. `asset PATH` resolves a site-root path, or joins it to `params.assets_url`
@@ -263,6 +301,10 @@ themes/default/
   static/
 ```
 
+A program may carry themes of its own in `Config.Themes`, a map of `fs.FS` by
+name. A theme in `themes_dir` wins over a carried one of the same name. A theme
+may also hold `archetypes/`.
+
 A theme can extend another theme:
 
 ```toml
@@ -288,6 +330,13 @@ along with empty directories. A theme switch leaves no stale files.
 `Force` ignores the fingerprint. `DryRun` reports without writing.
 
 ## Outputs
+
+A theme asks for a feed, a sitemap or `robots.txt` by having a template named
+`rss.xml` (an `index.xml` in every list), `sitemap.xml` or `robots.txt`; these
+are `text/template`. A `404` layout makes `404.html`.
+
+A page with `Load` and `Version` set produces its content only when written,
+for sites too large to hold in memory.
 
 `site.AddOutput(path, bytes)` and
 `site.AddTemplateOutput(path, template, context)` add files that are not pages:

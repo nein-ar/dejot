@@ -5,6 +5,7 @@ package ssg
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,26 +16,46 @@ import (
 // Config is the site configuration. Everything that is not a core path or
 // identity setting belongs in Params; templates read it through .Site.Params.
 type Config struct {
-	Title        string   `toml:"title"`
-	Description  string   `toml:"description"`
-	BaseURL      string   `toml:"base_url"`
-	LanguageCode string   `toml:"language_code"`
-	Theme        string   `toml:"theme"`
-	ThemesDir    string   `toml:"themes_dir"`
-	LayoutsDir   string   `toml:"layouts_dir"`
-	ContentDir   string   `toml:"content_dir"`
-	DataDir      string   `toml:"data_dir"`
-	StaticDir    string   `toml:"static_dir"`
-	StaticDirs   []string `toml:"static_dirs"`
-	OutputDir    string   `toml:"output_dir"`
-	CacheDir     string   `toml:"cache_dir"`
-	UglyURLs     bool     `toml:"ugly_urls"`
-	Extensions   []string `toml:"extensions"`
-	IndexFile    string   `toml:"index_file"`
+	Title         string   `toml:"title"`
+	Description   string   `toml:"description"`
+	BaseURL       string   `toml:"base_url"`
+	LanguageCode  string   `toml:"language_code"`
+	Theme         string   `toml:"theme"`
+	ThemesDir     string   `toml:"themes_dir"`
+	LayoutsDir    string   `toml:"layouts_dir"`
+	ContentDir    string   `toml:"content_dir"`
+	DataDir       string   `toml:"data_dir"`
+	StaticDir     string   `toml:"static_dir"`
+	StaticDirs    []string `toml:"static_dirs"`
+	ArchetypesDir string   `toml:"archetypes_dir"`
+	OutputDir     string   `toml:"output_dir"`
+	CacheDir      string   `toml:"cache_dir"`
+	UglyURLs      bool     `toml:"ugly_urls"`
+	Extensions    []string `toml:"extensions"`
+	IndexFile     string   `toml:"index_file"`
 
 	AllowCommands         bool     `toml:"allow_commands"`
 	CommandTimeoutSeconds int      `toml:"command_timeout_seconds"`
 	CommandDeps           []string `toml:"command_deps"`
+
+	// Taxonomies name the front matter lists that get term pages, such as tags
+	Taxonomies []string `toml:"taxonomies"`
+	// Paginate splits lists longer than this, 0 never
+	Paginate int `toml:"paginate"`
+	// FootnoteReturn is the text of the link back from a footnote
+	FootnoteReturn string `toml:"footnote_return"`
+	// GitInfo dates pages from the last commit that touched them
+	GitInfo bool `toml:"git_info"`
+	// IgnoreFiles are expressions of content paths that are not read
+	IgnoreFiles []string `toml:"ignore_files"`
+	BuildDrafts bool     `toml:"build_drafts"`
+	BuildFuture bool     `toml:"build_future"`
+
+	// Symbol gives what :name: stands for, such as an emoji. A program sets it,
+	// so that only one that wants them carries the table.
+	Symbol func(name string) (string, bool) `toml:"-" json:"-"`
+	// Themes are the ones the program carries, by name
+	Themes map[string]fs.FS `toml:"-" json:"-"`
 
 	// RootDir is the directory commands run in and the base for relative
 	// file/dir/git dependencies. It is derived, not configured.
@@ -51,10 +72,12 @@ type Config struct {
 var configKeys = map[string]bool{
 	"title": true, "description": true, "base_url": true, "language_code": true,
 	"theme": true, "themes_dir": true, "layouts_dir": true, "content_dir": true,
-	"data_dir": true, "static_dir": true, "static_dirs": true, "output_dir": true, "cache_dir": true,
+	"data_dir": true, "static_dir": true, "static_dirs": true, "archetypes_dir": true, "output_dir": true, "cache_dir": true,
 	"ugly_urls": true, "extensions": true, "index_file": true, "params": true,
 	"menus": true, "allow_commands": true, "command_timeout_seconds": true,
-	"command_deps": true,
+	"command_deps": true, "taxonomies": true, "paginate": true,
+	"footnote_return": true, "git_info": true,
+	"ignore_files": true, "build_drafts": true, "build_future": true,
 }
 
 // DefaultConfig returns a usable configuration. Paths are relative to the
@@ -64,12 +87,13 @@ func DefaultConfig() *Config {
 	return &Config{
 		Title:                 "Site",
 		LanguageCode:          "en",
-		Theme:                 "default",
+		Theme:                 defaultTheme,
 		ThemesDir:             "themes",
 		LayoutsDir:            "layouts",
 		ContentDir:            "content",
 		DataDir:               "data",
 		StaticDir:             "static",
+		ArchetypesDir:         archetypesName,
 		OutputDir:             "public",
 		CacheDir:              ".cache",
 		Extensions:            []string{".djot"},
@@ -147,6 +171,7 @@ func (c *Config) resolvePaths(base string) {
 	c.ContentDir = resolve(c.ContentDir)
 	c.DataDir = resolve(c.DataDir)
 	c.StaticDir = resolve(c.StaticDir)
+	c.ArchetypesDir = resolve(c.ArchetypesDir)
 	for i, p := range c.StaticDirs {
 		c.StaticDirs[i] = resolve(p)
 	}
@@ -170,7 +195,7 @@ func (c *Config) normalize() {
 		c.LanguageCode = "en"
 	}
 	if c.Theme == "" {
-		c.Theme = "default"
+		c.Theme = defaultTheme
 	}
 	if c.IndexFile == "" {
 		c.IndexFile = "_index"
@@ -186,49 +211,6 @@ func (c *Config) normalize() {
 	if c.BaseURL != "" && !strings.HasSuffix(c.BaseURL, "/") {
 		c.BaseURL += "/"
 	}
-}
-
-// ThemeDir returns the selected theme directory, or "" when it does not exist.
-func (c *Config) ThemeDir() string {
-	if c.Theme == "" || c.ThemesDir == "" {
-		return ""
-	}
-	p := filepath.Join(c.ThemesDir, c.Theme)
-	if stat, err := os.Stat(p); err == nil && stat.IsDir() {
-		return p
-	}
-	return ""
-}
-
-type themeManifest struct {
-	Name    string `toml:"name"`
-	Extends string `toml:"extends"`
-}
-
-// ThemeChain returns the theme directories from the root ancestor to the
-// selected theme. A theme may extend another one to inherit its layouts and
-// static files; the child simply overrides files with the same name.
-func (c *Config) ThemeChain() []string {
-	var chain []string
-	seen := make(map[string]bool)
-	name := c.Theme
-	for name != "" && !seen[name] {
-		seen[name] = true
-		dir := filepath.Join(c.ThemesDir, name)
-		if stat, err := os.Stat(dir); err != nil || !stat.IsDir() {
-			break
-		}
-		chain = append([]string{dir}, chain...)
-		next := ""
-		if data, err := os.ReadFile(filepath.Join(dir, "theme.toml")); err == nil {
-			var m themeManifest
-			if toml.Unmarshal(data, &m) == nil {
-				next = m.Extends
-			}
-		}
-		name = next
-	}
-	return chain
 }
 
 // Param returns a configuration parameter.

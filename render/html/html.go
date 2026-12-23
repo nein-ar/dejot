@@ -16,6 +16,15 @@ type HTMLRenderer struct {
 	tight        bool
 	indentStep   int
 	footnoteRefs map[uint32]bool
+
+	// Hooks takes over the rendering of the elements it wants
+	Hooks Hooks
+	// Backlink is the text of the link from a footnote back to its mention
+	Backlink string
+
+	headings []Heading
+	section  string
+	err      error
 }
 
 func init() {
@@ -34,18 +43,21 @@ func NewHTMLRenderer(doc *Document, p params.Params) *HTMLRenderer {
 			log.Printf("aspec/html: unsupported param %q", k)
 		}
 	}
-	return &HTMLRenderer{doc: doc, indentStep: indentStep, footnoteRefs: make(map[uint32]bool)}
+	return &HTMLRenderer{doc: doc, indentStep: indentStep, footnoteRefs: make(map[uint32]bool), Backlink: "↩︎"}
 }
 
 func (r *HTMLRenderer) Render(w io.Writer) error {
 	if len(r.doc.Nodes) == 0 {
 		return nil
 	}
-	err := r.renderNode(w, 0)
-	if err != nil {
+	r.headings, r.section, r.err = nil, "", nil
+	if err := r.renderNode(w, 0); err != nil {
 		return err
 	}
-	return r.renderFootnotes(w)
+	if err := r.renderFootnotes(w); err != nil {
+		return err
+	}
+	return r.err
 }
 
 func (r *HTMLRenderer) getBytes(start, end int32) []byte {
@@ -100,6 +112,23 @@ func (r *HTMLRenderer) extractPlainText(w *strings.Builder, idx int32) {
 
 func (r *HTMLRenderer) renderNode(w io.Writer, idx int32) error {
 	node := r.doc.Nodes[idx]
+	// sections carry the id their heading is known by
+	switch node.Type {
+	case NodeSection:
+		id, _, _ := r.attrs(idx)
+		defer func(outer string) { r.section = outer }(r.section)
+		r.section = id
+	case NodeHeading:
+		id, _, _ := r.attrs(idx)
+		if id == "" {
+			id = r.section
+		}
+		r.headings = append(r.headings, Heading{Level: r.level(idx), ID: id, Text: r.plainText(idx)})
+	}
+	if out, ok := r.hooked(idx); ok {
+		_, err := io.WriteString(w, out)
+		return err
+	}
 	switch node.Type {
 	case NodeDoc:
 		r.renderChildren(w, idx, -1)
@@ -580,7 +609,7 @@ func (r *HTMLRenderer) renderFootnotes(w io.Writer) error {
 		numStr := strconv.Itoa(num)
 		w.Write([]byte("<li id=\"fn" + numStr + "\">\n"))
 
-		backlink := "<a href=\"#fnref" + numStr + "\" role=\"doc-backlink\">↩︎</a>"
+		backlink := "<a href=\"#fnref" + numStr + "\" role=\"doc-backlink\">" + string(escapeHTMLText([]byte(r.Backlink))) + "</a>"
 		if contentIdx, ok := r.doc.FootnoteContent[label]; ok {
 			var buf bytes.Buffer
 			r.renderChildren(&buf, contentIdx, -1)

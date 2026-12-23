@@ -1,0 +1,120 @@
+package ssg
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+)
+
+func file(s string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(s)} }
+
+func TestThemeFeatures(t *testing.T) {
+	cfg, root := testSite(t)
+	cfg.Theme = "child"
+	cfg.BaseURL = "https://example.org/sub/"
+	cfg.Taxonomies = []string{"tags"}
+	cfg.Paginate = 2
+	cfg.Symbol = func(name string) (string, bool) { return "\U0001F604", name == "smile" }
+	cfg.Menus = map[string]any{"main": []any{
+		map[string]any{"name": "Second", "url": "/b", "weight": 2},
+		map[string]any{"name": "First", "url": "/a", "weight": 1},
+	}}
+	cfg.Themes = map[string]fs.FS{
+		"parent": fstest.MapFS{
+			"layouts/_default/baseof.html": file(`<title>{{ .Title }}</title>{{ if .Page.Uses "mermaid" }}MERMAID{{ end }}{{ block "main" . }}{{ end }}`),
+			"layouts/_default/single.html": file(`{{ define "main" }}<single>{{ .Page.TOC }}{{ .Content }}</single>{{ end }}`),
+			"layouts/_default/list.html": file(`{{ define "main" }}<list n={{ .Paginator.Number }}/{{ .Paginator.Total }} next={{ .Paginator.Next }}>` +
+				`{{ range .Paginator.Pages }}[{{ .Title }}: {{ .Summary }}]{{ end }}</list>{{ end }}`),
+			"layouts/_default/terms.html":            file(`{{ define "main" }}{{ range .Page.Terms }}{{ .Name }}={{ len .Pages }} {{ .Page.RelURL }};{{ end }}{{ end }}`),
+			"layouts/_markup/codeblock-mermaid.html": file(`<div class="mermaid">{{ .Element.Text }}</div>`),
+			"layouts/_markup/link-prev.html":         file(`<prev to="{{ .Element.Destination }}">{{ .Inner }}</prev>`),
+			"layouts/404.html":                       file(`{{ define "main" }}missing{{ end }}`),
+			"layouts/rss.xml":                        file(`<?xml version="1.0"?><rss>{{ range .Page.RegularPages }}<item>{{ .Permalink }}</item>{{ end }}</rss>`),
+			"layouts/sitemap.xml":                    file(`<urlset>{{ range .Site.Pages }}<url>{{ .Permalink }}</url>{{ end }}</urlset>`),
+			"static/theme.css":                       file("parent"),
+			"static/parent.css":                      file("parent"),
+		},
+		"child": fstest.MapFS{
+			"theme.toml":              file(`extends = "parent"`),
+			"static/theme.css":        file("child"),
+			"archetypes/default.djot": file("---\ntitle: \"{{ .Title }}\"\n---\n"),
+			"layouts/partials/x.html": file(`x`),
+			"layouts/_default/x.html": file(`{{ define "main" }}{{ partial "x" . }}{{ range .Menus.main }}{{ .Name }},{{ end }}{{ end }}`),
+		},
+	}
+	for name, body := range map[string]string{
+		"_index.djot":       "---\ntitle: Home\nlayout: x\n---\n",
+		"posts/_index.djot": "---\ntitle: Posts\n---\n",
+		"posts/a.djot":      "---\ntitle: A\ndate: 2026-01-03\ntags: [\"Plan 9\"]\n---\n## Part\n\n:smile: [doc](/d){.prev}\n\n``` mermaid\ngraph TD\n```\n",
+		"posts/b.djot":      "---\ntitle: B\ndate: 2026-01-02\ntags: [\"Plan 9\"]\n---\nbee\n",
+		"posts/c.djot":      "---\ntitle: C\ndate: 2026-01-01\n---\nsea\n",
+		"posts/d.djot":      "---\ntitle: D\ndraft: true\n---\n",
+		"posts/e.djot":      "---\ntitle: E\ndate: 2999-01-01\n---\n",
+	} {
+		writeFile(t, filepath.Join(cfg.ContentDir, name), body)
+	}
+
+	site, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := site.Build(); err != nil {
+		t.Fatal(err)
+	}
+	for name, wants := range map[string][]string{
+		"index.html":              {"<title>Home</title>", "xFirst,Second,"},
+		"posts/index.html":        {"n=1/2", "next=/sub/posts/page/2/", "[A: 😄 doc", "[B: bee]"},
+		"posts/page/2/index.html": {"n=2/2", "[C: sea]"},
+		"posts/a/index.html":      {"MERMAID", `<div class="mermaid">graph TD`, `<prev to="/d">doc</prev>`, `<nav id="TableOfContents"><ul><li><a href="#Part">Part</a></li></ul></nav>`, "😄"},
+		"tags/index.html":         {"Plan 9=2 /sub/tags/plan-9/;"},
+		"tags/plan-9/index.html":  {"[A: ", "[B: bee]"},
+		"404.html":                {"missing"},
+		"posts/index.xml":         {`<?xml version="1.0"?>`, "<item>https://example.org/sub/posts/a/</item>"},
+		"sitemap.xml":             {"<url>https://example.org/sub/tags/plan-9/</url>"},
+		"theme.css":               {"child"},
+		"parent.css":              {"parent"},
+	} {
+		out := read(t, filepath.Join(cfg.OutputDir, filepath.FromSlash(name)))
+		for _, want := range wants {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: missing %q in %q", name, want, out)
+			}
+		}
+	}
+	for _, gone := range []string{"posts/d/index.html", "posts/e/index.html"} {
+		if exists(filepath.Join(cfg.OutputDir, gone)) {
+			t.Errorf("%s was built", gone)
+		}
+	}
+
+	// a second build of the same sources does nothing, also after a reload
+	for range 2 {
+		res, err := site.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Skipped {
+			t.Fatal("unchanged site was built again")
+		}
+		if site, err = Load(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dst, err := NewContent(cfg, "posts/hello-there")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := read(t, dst); !strings.Contains(out, `title: "Hello There"`) {
+		t.Fatalf("archetype: %q", out)
+	}
+	_ = root
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
