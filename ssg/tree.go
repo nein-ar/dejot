@@ -120,9 +120,7 @@ func (s *Site) taxonomyPages(pages []*Page) []*Page {
 				t.Pages = append(t.Pages, p)
 			}
 		}
-		if len(terms) == 0 {
-			continue
-		}
+		// the site declared it, so its address holds before the first term
 		list := page(name, strings.Title(name), KindTaxonomy)
 		slugs := make([]string, 0, len(terms))
 		for slug := range terms {

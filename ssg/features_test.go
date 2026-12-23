@@ -16,7 +16,7 @@ func TestThemeFeatures(t *testing.T) {
 	cfg, root := testSite(t)
 	cfg.Theme = "child"
 	cfg.BaseURL = "https://example.org/sub/"
-	cfg.Taxonomies = []string{"tags"}
+	cfg.Taxonomies = []string{"tags", "kinds"}
 	cfg.Paginate = 2
 	cfg.Symbol = func(name string) (string, bool) { return "\U0001F604", name == "smile" }
 	cfg.Menus = map[string]any{"main": []any{
@@ -80,6 +80,7 @@ func TestThemeFeatures(t *testing.T) {
 		"tags/index.html":         {"Plan 9=2 /sub/tags/plan-9/;"},
 		"tags/plan-9/index.html":  {"[A: ", "[B: bee]"},
 		"404.html":                {"missing"},
+		"kinds/index.html":        {"<title>Kinds</title>"},
 		"js/m.js":                 {"m"},
 		"js/x.js":                 {"x"},
 		"posts/index.xml":         {`<?xml version="1.0"?>`, "<item>https://example.org/sub/posts/a/</item>"},
